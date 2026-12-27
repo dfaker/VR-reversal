@@ -1,23 +1,34 @@
-# VR-reversal
+# VR-Reversal GPU
 
-Uses MPV and a plugin to play a 3D side-by-side video as a 2D video, allows you to look around and zoom within the video, optionally logs the head motions to a file for later rendering out to a 2D video with ffmpeg.
+A GPU-accelerated fork of [dfaker's VR-Reversal](https://github.com/dfaker/VR-reversal). The original project and its mouse-look, projection controls, and motion-logging concept are by **dfaker**; this fork adapts the projection pipeline for GPU playback.
+
+This fork replaces the original CPU-based FFmpeg `v360` video filter with a GLSL projection shader running through mpv's `gpu-next` video output. It is intended to keep projection on the GPU and allow hardware video decoding to remain enabled (for example, `--hwdec=d3d11va` on supported Windows systems). Hardware decoding depends on the codec, GPU, and mpv backend.
+
+## Supported VR input formats
+
+- **Stereo layouts:** side-by-side (SBS) and top/bottom (TB); switch between them with `r`.
+- **180° equirectangular / hequirectangular:** the default and primary target. The input FOV bounds can be cycled through 90°, 180°, and 360° with `b`.
+- **360° equirectangular:** select `equirectangular` with `1`.
+- **Additional projection mappings:** Pannini-like and cylindrical are available through the input-projection selector. Equidistant fisheye and stereographic mappings are also present, but their current shader paths do not separate SBS/TB eyes, so treat those as experimental/monoscopic rather than supported stereoscopic inputs.
+
+The shader outputs one selected eye as a **flat 2D view**. It does not output a 3D headset view or convert the result into an SBS file during playback. Correct results depend on choosing the projection and stereo layout that match the source video.
 
 ![Example output](https://github.com/dfaker/VR-reversal/blob/master/example.gif?raw=true)
 
 # Installation and Usage:
 
-- Download the lastest MPV https://mpv.io/
-- Download the [360plugin.lua](https://raw.githubusercontent.com/dfaker/VR-reversal/master/360plugin.lua) plugin from this repo.
-- Play a video using the plugin with the command: `mpv --script=360plugin.lua --script-opts=360plugin-enabled=yes videoFile.mp4`
+- Download a recent mpv build with `gpu-next` support: https://mpv.io/
+- Keep `360plugin.lua` and `vr180-sbs-gpu.glsl` together in the same directory.
+- Play a video with: `mpv --hwdec=auto --vo=gpu-next --script=360plugin.lua --script-opts=360plugin-enabled=yes videoFile.mp4`
 
-If you want to enable this script automatically on startup in your regular MPV, you can place the config file from the `script-opts` directory in the corresponding MPV config directory, along with the script itself in MPV's `scripts` directory. To activate auto-starting of the script every MPV session, change `enabled=yes` in the config file.
+If you want to enable this script automatically on startup in your regular MPV, you can place the config file from the `script-opts` directory in the corresponding MPV config directory, along with both `360plugin.lua` and `vr180-sbs-gpu.glsl` in MPV's `scripts` directory. To activate auto-starting of the script every MPV session, change `enabled=yes` in the config file.
 
 If you want to save the 2D versions videos rather than just watch them you'll need a recent version of ffmpeg from https://ffmpeg.org/ but it's not needed just for viewing.
 
 Alternatively rather than using the command line, Microsoft Windows users may choose to:
 
-- Place mpv.exe, [vr-reversal.bat](https://raw.githubusercontent.com/dfaker/VR-reversal/master/vr-reversal.bat) and [360plugin.lua](https://raw.githubusercontent.com/dfaker/VR-reversal/master/360plugin.lua) (the latter two are available as a Zip file in [releases](https://github.com/dfaker/VR-reversal/releases)) in the same directory.
-- Run `vr-reversal.bat`
+- Place `mpv.exe`, `360plugin.lua`, and `vr180-sbs-gpu.glsl` in the same directory. Use a launcher `.bat` that passes `--hwdec=d3d11va --vo=gpu-next` on supported Windows systems.
+- Run your GPU-enabled launcher `.bat`.
 - Drag and drop videos onto the MPV window.
 
 # Controls
@@ -40,7 +51,7 @@ Control where you're looking with the mouse:
 
 or alternately look around with these keys:
 
-- `i`,`j`,`k`,`l` look around 
+- `i`,`j`,`k`,`l` look around
 - `u`,`o` roll head
 - `=`,`-` zoom
 - `TAB` center view
@@ -60,8 +71,7 @@ Advanced projection controls:
 - `r` toggle stereo mode between top/bottom and side by-side
 - `b` cycle input fov bounds between 180,360 and 90
 - `1` cycle through input projections
-- `2` cycle through output projections
-- `p` cycle through 2D output modes including flat 2D, reprojected side by side and anaglyph modes.
+- `2` cycle the output projection (flat or stereographic). Playback output remains a single-eye 2D view.
 
 Most of the standard default MPV controls are maintained:
 
@@ -78,6 +88,7 @@ And finally when you are done:
 You can configure the default keybindings in the `script-opts/360plugin.conf` file, or override them in your `input.conf` file as usual.
 
 # 'Head' Motion Logging and saving your clips
+
 If you have pressed `n` during your session your 'head' movements in the video will be logged to a file named `{originalFilename}_3dViewHistory_{sectionNumber}.txt` this is in the format of motion commands to be processed by ffmpeg https://ffmpeg.org/
 
 The script will create a batch file `convert_3dViewHistory.bat` after you exit the player, if you have ffmpeg installed you may simply run this file to perform the conversion to 2D .mp4 clips automatically.
