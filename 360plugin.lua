@@ -5,7 +5,7 @@
 -- The following default key bindings can also be reconfigured in the same way
 -- (including via CLI) without editing this script at all.
 local opts = {
-	["enabled"]=false,
+	["enabled"]=true,
 	["toggle_vr360"]="v",
 	["cycle_input"]="1",
 	["cycle_output"]="2",
@@ -95,12 +95,7 @@ local smoothMouse = true
 
 local scaling   = 'linear'
 
- 
 local in_stereo  = 'sbs'
-local outputMode = '2d'
-local out_stereo = '2d'
-local anaglyph_filter = ""
-local sarOutput = 1.0
 
 local h_flip    = '0'
 local in_flip   = ''
@@ -110,6 +105,74 @@ local interp    = 'cubic'
 local startTime = nil
 
 local filterIsOn = false
+
+-- GPU shader replacement for the original v360 video filter.
+local shader_file = 'vr180-sbs-gpu.glsl'
+local function get_script_dir()
+	local dir = mp.get_script_directory and mp.get_script_directory() or nil
+	if dir and dir ~= '' then return dir end
+	local src = debug.getinfo(1, 'S').source or ''
+	if src:sub(1, 1) == '@' then src = src:sub(2) end
+	dir = src:match('^(.*)[/\\][^/\\]+$')
+	return (dir and dir ~= '') and dir or (mp.get_property('working-directory') or '.')
+end
+local script_dir = get_script_dir()
+local shader_path = script_dir .. '/' .. shader_file
+local shader_name = shader_file:gsub('%.glsl$', '')
+local shaderReady = false
+local shaderInitTimer = nil
+local saved_scale = nil
+
+local gpu_scalers = {
+	linear = 'bilinear',
+	nearest = 'oversample',
+	cubic = 'catmull_rom',
+	lagrange9 = 'lanczos',
+	lanczos = 'lanczos'
+}
+
+local setGpuScaler = function()
+	mp.set_property('scale', gpu_scalers[scaling] or 'bilinear')
+end
+
+local setShaderParam = function(name, value)
+	mp.commandv('change-list', 'glsl-shader-opts', 'append', shader_name .. '/' .. name .. '=' .. tostring(value))
+end
+
+local packedView = function()
+	local yaw_i = math.max(0, math.min(36000, math.floor((yaw + 180.0) * 100.0 + 0.5)))
+	local pitch_i = math.max(0, math.min(36000, math.floor((pitch + 180.0) * 100.0 + 0.5)))
+	return yaw_i * 36001 + pitch_i
+end
+
+local applyShaderParams = function()
+	local input_proj = 0
+	for i, projection in ipairs(inputProjections) do
+		if projection == inputProjection then
+			input_proj = i - 1
+			break
+		end
+	end
+
+	local output_proj = 0
+	for i, projection in ipairs(outputProjections) do
+		if projection == outputProjection then
+			output_proj = i - 1
+			break
+		end
+	end
+
+	setShaderParam('VIEW', packedView())
+	setShaderParam('ROLL', roll)
+	setShaderParam('FOV', dfov)
+	setShaderParam('EYE', tonumber(h_flip))
+	setShaderParam('STEREO_TB', in_stereo == 'tb' and 1 or 0)
+	setShaderParam('INPUT_FOV', idfov)
+	setShaderParam('INPUT_PROJ', input_proj)
+	setShaderParam('OUTPUT_PROJ', output_proj)
+	setShaderParam('OUTPUT_MODE', 0)
+	setShaderParam('QUALITY', res)
+end
 
 local mousePos = {}
 local lasttimePos = nil
@@ -232,11 +295,17 @@ end
 
 local updateFilters = function ()
 	if not filterIsOn then
-		mp.command_native_async({"no-osd", "vf", "add", string.format("@vrrev:%sv360=%s:%s:reset_rot=1:in_stereo=%s:out_stereo=%s:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%s:roll=%.3f:w=%s*192.0:h=%.3f*108.0:h_flip=%s:interp=%s,setsar=sar=%.3f%s",in_flip,inputProjection,outputProjection,in_stereo,out_stereo,idfov,dfov,yaw,pitch,roll,res,res,h_flip,scaling,sarOutput,anaglyph_filter)}, updateComplete)
-		filterIsOn=true
-	elseif not updateAwaiting then
-		updateAwaiting=true
-		mp.command_native_async({"no-osd", "vf", "set", string.format("@vrrev:%sv360=%s:%s:reset_rot=1:in_stereo=%s:out_stereo=%s:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%s:roll=%.3f:w=%s*192.0:h=%.3f*108.0:h_flip=%s:interp=%s,setsar=sar=%.3f%s",in_flip,inputProjection,outputProjection,in_stereo,out_stereo,idfov,dfov,yaw,pitch,roll,res,res,h_flip,scaling,sarOutput,anaglyph_filter)}, updateComplete)
+		mp.commandv('change-list', 'glsl-shaders', 'append', shader_path)
+		filterIsOn = true
+		shaderReady = false
+		shaderInitTimer = mp.add_timeout(0.3, function()
+			shaderInitTimer = nil
+			if not filterIsOn then return end
+			shaderReady = true
+			applyShaderParams()
+		end)
+	elseif shaderReady then
+		applyShaderParams()
 	end
 	writeHeadPositionChange()
 end
@@ -367,47 +436,6 @@ local toggleSmoothMouse  = function()
 	end
 end
 
-local switchoutputsbs = function()
-	if outputMode == 'sbs2l:arcd' then
-		out_stereo = '2d'
-		outputMode = '2d'
-		anaglyph_filter=""
-		sarOutput = 1.0
-		mp.osd_message("2d output mode")
-	elseif outputMode == '2d' then
-		out_stereo = 'sbs'
-		outputMode = 'sbs'
-		anaglyph_filter=""
-		sarOutput = 1.0
-		mp.osd_message("Side by side full width output mode")
-	elseif outputMode == 'sbs' then
-		out_stereo = 'sbs'
-		outputMode = 'sbs-hw'
-		anaglyph_filter=""
-		sarOutput = 0.5
-		mp.osd_message("side by side half width output mode")
-	elseif outputMode == 'sbs-hw' then
-		out_stereo = 'sbs'
-		outputMode = 'sbs2l:arcg'
-		anaglyph_filter=",stereo3d=sbs2l:arcg"
-		sarOutput = 0.5
-		mp.osd_message("Red cyan gray/monochrome anaglyph output mode")
-	elseif outputMode == 'sbs2l:arcg' then
-		out_stereo = 'sbs'
-		outputMode = 'sbs2l:arbg'
-		anaglyph_filter=",stereo3d=sbs2l:arbg"
-		sarOutput = 0.5
-		mp.osd_message("Red blue gray/monochrome anaglyph output mode")
-	elseif outputMode == 'sbs2l:arbg' then
-		out_stereo = 'sbs'
-		outputMode = 'sbs2l:arcd'
-		anaglyph_filter=",stereo3d=sbs2l:arcd"
-		sarOutput = 0.5
-		mp.osd_message("Red cyan dubois anaglyph output mode")
-	end
-	updateFilters()
-end
-
 local switchScaler = function()
 	if scaling == 'nearest' then
 		scaling = 'cubic'
@@ -421,6 +449,7 @@ local switchScaler = function()
 		scaling = 'nearest'
 	end
 	mp.osd_message("Scaling algorithm: " .. scaling,5.5)
+	setGpuScaler()
 	updateFilters()
 end
 
@@ -597,25 +626,20 @@ local save_props = function()
 		local propv = (mp.get_property(k) or "NIL")
 		saved_props[k] = propv
 
-		if k == "hwdec" and propv ~= "no" then
-			-- Workaround: hardware acceleration rarely works well, so we have to disable it.
-			-- Error: [ffmpeg] Impossible to convert between the formats supported by 
-			-- the filter 'mpv_src_default_in' and the filter 'auto_scaler_0'
-			mp.osd_message("Temporarily turning off hardware decoding.", 1.5)
-			mp.set_property("hwdec", "no")
-		end
 	end
 end
 
 local restore_props = function()
 	for k, v in pairs(saved_props) do
-		if v ~= "NIL" then
-			if k == "hwdec" then
-				-- Can also be displayed in osd console with "show-text ${hwdec-current}"
-				mp.osd_message(string.format("Restoring hardware acceleration: %s", v), 1.5)
-			end
-			mp.set_property(k, v)
+		if v == "NIL" then
+			goto continue
 		end
+		if k == "hwdec" then
+			-- Can also be displayed in osd console with "show-text ${hwdec-current}"
+			mp.osd_message(string.format("Restoring hardware acceleration: %s", v), 1.5)
+		end
+		mp.set_property(k, v)
+		::continue::
 	end
 
 	for k, _ in pairs(saved_props) do
@@ -639,6 +663,7 @@ local recordingStatusTimer = nil
 
 local initFunction = function()
 	save_props()
+	saved_scale = mp.get_property("scale")
 	for key, pref in pairs(bindings) do
 		mp.add_forced_key_binding(key, pref["name"], pref["fn"], pref["flags"])
 	end
@@ -647,6 +672,7 @@ local initFunction = function()
 	-- It seems not forcing fullscreen may cause minor issues. Use with caution.
 	mp.set_property("fullscreen", opts["fullscreen"])
 	mp.set_property("osd-font-size", opts["osd-font-size"])
+	setGpuScaler()
 
 	mp.register_event("end-file", onExit)
 	mp.register_event("shutdown", onExit)
@@ -661,15 +687,24 @@ local teardownFunction = function()
 		recordingStatusTimer:kill()
 		recordingStatusTimer = nil
 	end
+	if shaderInitTimer ~= nil then
+		shaderInitTimer:kill()
+		shaderInitTimer = nil
+	end
 	filterIsOn = false
+	shaderReady = false
 	updateAwaiting = true
 	mp.unregister_event(onExit)
 	onExit()
-	-- Remove bindings before to avoid updating the filter with mouse movements
+	-- Remove bindings before to avoid updating the shader with mouse movements
 	restore_keybinds()
-	-- Remove filter before restoring hardware acceleration to avoid potential errors
-	mp.command_native({"no-osd", "vf", "remove", "@vrrev"}, updateComplete)
+	-- Remove shader before restoring hardware acceleration to avoid potential errors
+	mp.commandv('change-list', 'glsl-shaders', 'remove', shader_path)
 	restore_props()
+	if saved_scale ~= nil then
+		mp.set_property('scale', saved_scale)
+		saved_scale = nil
+	end
 end
 
 local toggleVR = function()
